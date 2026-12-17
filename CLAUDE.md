@@ -57,12 +57,60 @@ already received that announcement; attaching from a client causes no bus reset 
 phone can observe. Request/response devices are unaffected. See
 `Documentation/development/android-adb-validation.md`.
 
-**Does not work, and cannot be made to.** Devices whose interfaces macOS actually
-holds — HID, mass storage, audio, cameras. `bind` refuses these up front with an
-explanation naming the owner. This was measured, not assumed: `USBInterfaceOpenSeize`
-returns the same `kIOReturnExclusiveAccess` as a plain open, and neither unmounting
-nor ejecting releases a device. Only the DriverKit USB transport entitlements would
-change it, and Apple has to grant those.
+**Devices macOS holds are captured, not refused — validated on hardware for mass
+storage only.** HID, audio, cameras, CDC-ACM and mass storage are taken from macOS
+when a client attaches them: `IOUSBHostDeviceIO` opens the device through IOUSBHost
+and, when a driver holds an interface, recreates it with
+`IOUSBHostObjectInitOptionsDeviceCapture`, which root may use without the
+`com.apple.vm.device-access` entitlement. The drivers are terminated; destroying the
+device on detach resets it and lets them match again. `USBInterfaceOpenSeize`
+(measured, 2026-08-06) does not release a driver and neither unmounting nor ejecting
+does; capture is a different operation. `bind` no longer refuses held devices, it says
+what attaching will take. `sudo usbipd probe <busid>` opens a device exactly as an
+attach does.
+
+Mass storage works, measured on macOS 27.0.1 (M4 Mac mini) with a USB BD-RE drive
+(18a5:0428): first through `sudo usbipd probe`, then end to end, attached to Windows 11
+through usbip-win2 0.9.8.1 with a disc read. Five things it took:
+- **Capture terminates the storage driver.** The old interface node stays behind.
+  Without a fresh selection the driver can be found back on it; selecting
+  configuration 0, then the current one with `matchInterfaces: false`, gives a new
+  interface node with nothing on it.
+- **The Full Disk Access check.** That interface then opens only for a process with
+  Full Disk Access. Without it, the open fails with `kIOReturnInternalError`, which
+  root does not get past. The check goes by the app the daemon was started from:
+  `sudo` in Terminal passes; `sudo` over SSH was refused although the SSH session could
+  read protected files. `ProcessLineage` names the chain in the error. A grant on the
+  binary itself, which a daemon started at boot would need, is untested, and a local
+  build's ad hoc signature would tie it to that one build.
+- **`kIOReturnInternalError` while the driver is still attached.** That is also what
+  macOS 27 returns before capture, rather than `kIOReturnExclusiveAccess`. So a driver
+  attached to an interface is what marks it held.
+- **IOUSBHost's own stall code.** A stalled endpoint completes with
+  `kUSBHostReturnPipeStalled` (0xe0005000), not IOUSBLib's `kIOUSBPipeStalled`
+  (0xe000404f). Both must become EPIPE: as EPROTO, Windows never cleared the halt or
+  read the status, and USBSTOR failed the device with code 10. A drive with no disc
+  stalls as a matter of course.
+- **The tray lock macOS leaves.** macOS locks a drive's tray while it has a disc, at
+  media detection and before any mount, and a capture terminates its drivers with the
+  lock still set. Windows' eject was then refused with ILLEGAL REQUEST 53/02 (medium
+  removal prevented), but only when macOS had held the drive with a disc in long enough.
+  After a capture, `IOUSBHostDeviceIO` sends every LUN of each bulk-only storage
+  interface PREVENT ALLOW MEDIUM REMOVAL (allow) through `BulkOnlyMediumLock`, before
+  the client has the device. A reset would clear the lock too, but `resetWithError`
+  ends the session and macOS's drivers would match the new device object and lock it
+  again. After the unlock the configuration is selected again: the exchange leaves the
+  bulk endpoints' data toggles on DATA1, the client's SET_CONFIGURATION is a no-op for
+  the current configuration, and Windows' first command block was then acknowledged
+  and dropped. That is most likely because its SET_INTERFACE reset the device's
+  toggles and not the host's; the INQUIRY hung for 20 seconds until Windows sent it
+  again.
+
+`usbipd probe` prints each step: interface registry IDs and attached drivers before
+and after. A device with mounted volumes is refused rather than captured.
+`usbipd kext <busid>` (`CodelessClaimKext`) remains as a fallback for a release that
+keeps a storage driver on anyway. Its personalities out-match the storage class
+drivers with a bare IOService; loading it needs SIP off.
 
 "USB-serial" is not one answer, and this file gave the wrong one twice — first that
 none of it works, then that all of it does. It depends on which driver macOS attaches:
@@ -76,9 +124,9 @@ none of it works, then that all of it does. It depends on which driver macOS att
   interface (class 2, `AppleUSBACMControl`) returns `kIOReturnExclusiveAccess`. The
   data path carries the bytes; the control path carries `SET_LINE_CODING` and
   `SET_CONTROL_LINE_STATE` — baud rate, DTR and RTS. So a CDC-ACM device cannot be
-  served usefully: a client can be handed the bytes but can never set the line up.
-  This is the class most dev boards with native USB present, and it is the one case
-  where a DriverKit entitlement would actually change the answer.
+  served usefully without capture: a client can be handed the bytes but can never set
+  the line up. Capturing the device as root should release the control half with the
+  rest; that has not been tried on hardware.
   Note also that `AppleUSBACMData` publishes `/dev/cu.*` through `IOSerialBSDClient`
   while that interface is simultaneously openable — the conflict hazard, confirmed.
 - **CH340, PL2303 and the rest** have not been measured. Do not assume either way.
@@ -86,10 +134,47 @@ none of it works, then that all of it does. It depends on which driver macOS att
 Which is why ownership is decided by attempting the open rather than by reading driver
 names: a driver being attached settles nothing, and the chip alone does not tell you.
 
-**Untested.** Interrupt endpoints (no unbound interrupt device has been available).
-Isochronous is not merely untested but structurally incomplete: alternate settings are
-never selected and pipes are discovered once at open, so a UVC device's isochronous
-endpoints would never appear. See `Documentation/development/probe-rs-validation.md`.
+**The attached-device path.** An import opens the device before it is answered and
+hands the connection to a `USBIPAttachment`, which queues every URB with IOUSBHost as
+it arrives and replies from the completion; nothing blocks, and each endpoint keeps
+its order. It carries out SET_CONFIGURATION (through the host, unmatched by macOS's
+drivers), SET_INTERFACE (replacing the interface's pipes),
+CLEAR_FEATURE(ENDPOINT_HALT) (device side by request, host side by `clearStall`) and
+answers SET_ADDRESS and hub port resets itself. Linux's server resets the device for a
+port reset; here a reset would end the capture and hand the device back to macOS. A
+device that goes away while attached is waited for (`DeviceComeback`, 10 s): the
+attachment holds the client's requests, and if the same device comes back at its port
+(`IOUSBHostDeviceIO.reopen` compares the registry identity, then the descriptors) it
+is captured again without the medium unlock but with a Bulk-Only reset recovery of
+each storage interface. Without it the BD-RE drive took no command block for minutes,
+most likely because the capture cut off a command macOS's drivers had begun; with the
+reset it took the client's next command block at once after a comeback. Then the
+client's settings are selected again, what went with the old device is answered
+EPROTO, and the held requests go to the new one. The BD-RE drive at times dropped off
+the bus at its 32-second standby after fast reads, under macOS alone too, and was back
+in 0.6 s. Isochronous transfers are IOUSBHost transaction lists, one per USB/IP packet
+(macOS 12+). The TCP stream is framed by `USBIPStreamFramer`; before that, each read
+was taken as exactly one message. The older `USBRequestHandler` / `USBSubmitProcessor`
+/ `IOKitUSBInterface` pipeline is now reached only by unit tests that build a
+`RequestProcessor` without an attachment opener.
+
+**Validated on hardware for bulk and control transfers only.** The BD-RE drive went
+through all of the above that bulk-only storage uses: capture, control and bulk
+transfers, stalls and CLEAR_FEATURE(ENDPOINT_HALT) (which IOUSBHost refuses as a raw
+control request, 0xe00002e2, so the attachment clears the stall through the pipe's
+`clearStall` instead), and handing the device back. Interrupt
+endpoints and isochronous streams have not been on hardware. `USBIPAttachmentTests`
+drive the attachment against a recording device. See
+`Documentation/development/probe-rs-validation.md` for how interop was validated before.
+
+**Tracing and the network.** `USBIPD_TRACE` in the daemon's environment logs every
+URB: CMD_SUBMIT and CMD_UNLINK, requests carried out on the host, completions with
+their IOReturn, replies. Each line is timestamped, so a trace shows where time goes.
+For the BD-RE drive over Wi-Fi, the drive answered in about a millisecond, the daemon
+added nothing, and the client's round trips (three per SCSI command) set the pace. The
+listener sets TCP_NODELAY, and `IOUSBHostDeviceIO` pools transfer buffers by size: the
+attachment hands each one back through `recycle` once its transfer has completed and
+the reply has been copied out.
 
 The **SystemExtension subsystem was removed in 0.7.0** — some 24,000 lines that no
 shipping path could reach. `OSSystemExtensionRequest` resolves extensions inside the
@@ -100,12 +185,10 @@ implementation would slot into, satisfied by `UserspaceDeviceClaimManager`, whic
 intent and says so. See
 `Documentation/development/system-extension-archive/why-it-was-removed.md`.
 
-Serving the devices macOS *does* hold — HID, mass storage, audio, cameras, and CDC-ACM
-control interfaces — needs a DriverKit extension, which needs an app bundle in
-`/Applications` to activate it, which needs a capability Apple has not granted. That
-work is planned but not started: see
-`Documentation/development/app-bundle-phase-2.md`, which records the measurements, the
-chosen non-breaking distribution shape, and the two questions to settle first.
+A DriverKit extension would serve held devices without root and without capture, but
+needs an app bundle in `/Applications` and a capability Apple has not granted; see
+`Documentation/development/app-bundle-phase-2.md`. Capture makes it unnecessary for
+everything except, possibly, mass storage.
 
 ## Architecture
 
