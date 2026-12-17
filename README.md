@@ -250,33 +250,6 @@ usbip.exe port
 usbip.exe detach -p <port-number>
 ```
 
-### Storage devices over a network
-
-A storage client sends one SCSI command at a time, and each takes three USB/IP round
-trips — the command block, the data and the status — each waiting for the one before.
-So the network's round-trip time, not the device or the daemon, usually sets the pace.
-Measured with a USB BD-RE drive attached to Windows over Wi-Fi: the drive answered each
-transfer in about a millisecond, the daemon added nothing measurable, and the round
-trips took a median of 9 ms each. A link with shorter round trips, such as a wired one,
-should help more than anything on the Mac can.
-
-On Windows, an Explorer window open on an optical drive makes Explorer ask the drive
-for its features about 34 times a second. Locally that goes unnoticed; over the network
-it took most of the link. Closing the window made reads several times faster.
-
-Give a bus-powered optical drive enough power: its own USB 3 cable, or a powered hub. A
-drive running at USB 2 once dropped off the bus while spinning up a disc (macOS's kernel
-log says "hardware connection lost").
-
-The same BD-RE drive at USB 3 at times dropped off the bus as it went to standby, about
-32 seconds after a fast read, and was back 0.6 seconds later. It did so with macOS alone
-too, which recovers without a word. The daemon holds an attached client's requests while
-its device comes back, for up to 10 seconds, and the client keeps the device if the same
-one comes back at the same port. One that stays away ends the session, as an unplugged
-device does. Windows, caught mid-mount by a drive going away like that, would then not
-start its CD-ROM driver for the drive again (problem code 38) until it restarted;
-restarting Explorer did not clear it.
-
 ### Seeing what a client and a device said
 
 Set `USBIPD_TRACE` in the daemon's environment to log every request, every request the
