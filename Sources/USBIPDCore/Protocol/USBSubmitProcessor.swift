@@ -485,8 +485,8 @@ public class USBSubmitProcessor {
         // This is a simplified implementation - in practice, we would
         // query the device descriptor to determine the actual transfer type
         
-        // Isochronous transfers carry a packet count.
-        if request.numberOfPackets > 0 {
+        // Non-ISO clients send either zero or the USB/IP sentinel -1.
+        if request.numberOfPackets != 0 && request.numberOfPackets != UInt32.max {
             return .isochronous
         }
 

@@ -183,6 +183,19 @@ final class USBRequestProcessorTests: XCTestCase {
         XCTAssertEqual(response.actualLength, 512)
     }
     
+    func testWindowsNonIsoPacketMarkerUsesBulkAndSurvivesReply() async throws {
+        let payload = Data([1, 2, 3])
+        mockDeviceCommunicator.setBulkTransferResponse(payload)
+        let bytes = try createUSBSubmitRequestData(
+            seqnum: 1503, devid: USBRequestProcessorTests.testDevid, direction: 1,
+            endpoint: 4, bufferLength: 512, numberOfPackets: .max)
+        let reply = try await submitProcessor.processSubmitRequest(bytes)
+        let response = try USBIPSubmitResponse.decode(from: reply)
+        XCTAssertEqual(response.status, 0)
+        XCTAssertEqual(response.transferBuffer, payload)
+        XCTAssertEqual(response.numberOfPackets, UInt32.max)
+    }
+
     func testProcessSubmitRequestBulkTransferIn() async throws {
         // Configure mock for bulk IN transfer
         let responseData = Data(repeating: 0xCD, count: 256)
