@@ -673,6 +673,25 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         )
     }
     
+    /// USB/IP decodes a header-only OUT request with a nil payload. A ZLP
+    /// still needs one pipe write, with a valid pointer and a byte count of zero.
+    static func writeBulkOut(
+        data: Data?, length: UInt32,
+        write: (UnsafeMutableRawPointer, UInt32) -> IOReturn
+    ) throws -> IOReturn {
+        let count = data?.count ?? 0
+        guard count == Int(length) else {
+            throw USBRequestError.bufferSizeMismatch(expected: length, actual: UInt32(clamping: count))
+        }
+        guard let data, !data.isEmpty else {
+            var placeholder: UInt8 = 0
+            return write(&placeholder, 0)
+        }
+        return data.withUnsafeBytes { bytes in
+            write(UnsafeMutableRawPointer(mutating: bytes.baseAddress!), length)
+        }
+    }
+
     private func performBulkTransfer(
         endpoint: UInt8,
         data: Data?,
@@ -683,10 +702,6 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         // Validate parameters
         guard timeout > 0 && timeout <= 60000 else {
             throw USBRequestError.timeoutInvalid(timeout)
-        }
-        
-        guard bufferLength > 0 else {
-            throw USBRequestError.invalidParameters
         }
         
         // Check if this is an IN or OUT transfer based on endpoint direction
@@ -710,6 +725,9 @@ public final class IOKitUSBInterface: @unchecked Sendable {
         let result: IOReturn
         
         if isInTransfer {
+            guard bufferLength > 0 else {
+                throw USBRequestError.invalidParameters
+            }
             // IN transfer (device to host) - ReadPipeTO.
             //
             // This used ReadPipe, which has no timeout and blocks until the device
@@ -744,28 +762,16 @@ public final class IOKitUSBInterface: @unchecked Sendable {
                 logger.warning("Bulk IN transfer failed with result: \(result)")
             }
         } else {
-            // OUT transfer (host to device) - WritePipe
-            if let data = data {
-                guard data.count <= Int(bufferLength) else {
-                    throw USBRequestError.bufferSizeMismatch(expected: bufferLength, actual: UInt32(data.count))
-                }
-                
-                actualLength = UInt32(data.count)
-                result = data.withUnsafeBytes { bytes in
-                    let buffer = UnsafeMutableRawPointer(mutating: bytes.baseAddress!)
-                    return interface.vtable.WritePipeTO(interface, pipeRef, buffer, actualLength, timeout, timeout)
-                }
-
-                if result == kIOReturnSuccess {
-                    logger.debug("Bulk OUT transfer completed: \(actualLength) bytes written")
-                } else if result == kIOReturnTimeout {
-                    logger.debug("Bulk OUT transfer timed out after \(timeout)ms")
-                } else {
-                    logger.warning("Bulk OUT transfer failed with result: \(result)")
-                }
+            result = try Self.writeBulkOut(data: data, length: bufferLength) { buffer, length in
+                interface.vtable.WritePipeTO(interface, pipeRef, buffer, length, timeout, timeout)
+            }
+            if result == kIOReturnSuccess {
+                actualLength = bufferLength
+                logger.debug("Bulk OUT transfer completed: \(actualLength) bytes written")
+            } else if result == kIOReturnTimeout {
+                logger.debug("Bulk OUT transfer timed out after \(timeout)ms")
             } else {
-                logger.error("No data provided for bulk OUT transfer")
-                result = kIOReturnBadArgument
+                logger.warning("Bulk OUT transfer failed with result: \(result)")
             }
         }
         
