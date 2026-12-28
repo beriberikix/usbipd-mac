@@ -295,7 +295,7 @@ public class USBDeviceCommunicatorImplementation: USBDeviceCommunicator, @unchec
     ///   - request: USB request to validate
     ///   - expectedType: Expected transfer type
     /// - Throws: USBRequestError if validation fails
-    private func validateRequest(_ request: USBRequestBlock, expectedType: USBTransferType) throws {
+    func validateRequest(_ request: USBRequestBlock, expectedType: USBTransferType) throws {
         // Validate transfer type matches expectation
         guard request.transferType == expectedType else {
             logger.error("Request transfer type mismatch: expected \(expectedType), got \(request.transferType)")
@@ -318,8 +318,9 @@ public class USBDeviceCommunicatorImplementation: USBDeviceCommunicator, @unchec
             }
             
         case .bulk, .interrupt:
-            // Bulk and interrupt transfers require buffer length
-            guard request.bufferLength > 0 else {
+            // A host can explicitly terminate a bulk OUT transfer with a zero-length packet.
+            let bulkOut = expectedType == .bulk && request.direction == .out
+            guard request.bufferLength > 0 || bulkOut else {
                 logger.error("Bulk/Interrupt transfer requires valid buffer length")
                 throw USBRequestError.invalidParameters
             }
